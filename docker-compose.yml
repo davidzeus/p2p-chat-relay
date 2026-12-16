@@ -6,8 +6,12 @@ services:
     container_name: p2p-chat-relay
     restart: unless-stopped
     read_only: true
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 512m
     environment:
       NODE_NAME: ${NODE_NAME:-home-relay-01}
       NODE_WS_URL: ${NODE_WS_URL:-wss://relay.example.com/ws}
@@ -21,14 +25,20 @@ services:
         condition: service_healthy
     networks:
       - internal_net
+      - redis_net
 
   redis:
     image: redis:7-alpine
     container_name: p2p-chat-redis
+    user: "999:999"
     restart: unless-stopped
     read_only: true
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 320m
     command:
       - redis-server
       - --save
@@ -39,21 +49,45 @@ services:
       - 256mb
       - --maxmemory-policy
       - volatile-ttl
+      - --protected-mode
+      - "yes"
+      - --rename-command
+      - FLUSHALL
+      - ""
+      - --rename-command
+      - FLUSHDB
+      - ""
+      - --rename-command
+      - CONFIG
+      - ""
+      - --rename-command
+      - EVAL
+      - ""
+      - --rename-command
+      - DEBUG
+      - ""
+      - --rename-command
+      - SHUTDOWN
+      - ""
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 5
     networks:
-      - internal_net
+      - redis_net
 
   cloudflared:
     image: cloudflare/cloudflared:latest
     container_name: p2p-chat-cloudflared
     restart: unless-stopped
     read_only: true
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 256m
     command: tunnel --no-autoupdate run
     environment:
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?Define CLOUDFLARE_TUNNEL_TOKEN en .env}
@@ -68,6 +102,10 @@ services:
     profiles: ["with-turn"]
     restart: unless-stopped
     network_mode: host
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - ./coturn/turnserver.conf:/etc/coturn/turnserver.conf:ro
     command:
@@ -81,3 +119,6 @@ networks:
   internal_net:
     driver: bridge
     internal: false
+  redis_net:
+    driver: bridge
+    internal: true

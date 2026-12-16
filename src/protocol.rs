@@ -9,6 +9,14 @@ pub const ONION_PACKET_SIZE: usize = 1024;
 /// TTL por defecto en Redis RAM para mensajes offline (24 horas).
 pub const REDIS_INBOX_TTL_SECS: i64 = 86_400;
 
+/// Máximo de mensajes encolados en RAM por cada `peer_id` para evitar agotamiento de memoria.
+pub const MAX_INBOX_MESSAGES: isize = 500;
+
+/// Valida que un `peer_id` tenga exactamente 64 caracteres hexadecimales (hash BLAKE3).
+pub fn is_valid_peer_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Tipos de señalización ICE/STUN para establecimiento P2P.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

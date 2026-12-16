@@ -6,8 +6,10 @@ mod relay;
 use std::env;
 use std::sync::Arc;
 
-use axum::extract::{State, WebSocketUpgrade};
-use axum::response::{IntoResponse, Json};
+use axum::extract::{DefaultBodyLimit, Request, State, WebSocketUpgrade};
+use axum::http::{HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
 use axum::Router;
 use serde::Serialize;
@@ -69,6 +71,8 @@ async fn main() {
         .route("/health", get(health_handler))
         .route("/node-info", get(node_info_handler))
         .route("/ws", get(ws_handler))
+        .layer(DefaultBodyLimit::max(4096))
+        .layer(middleware::from_fn(security_headers))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&bind_addr)
@@ -96,10 +100,27 @@ async fn node_info_handler(State(state): State<Arc<RelayState>>) -> impl IntoRes
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<RelayState>>,
-) -> impl IntoResponse {
+) -> Response {
+    let Ok(auth_permit) = state.auth_semaphore.clone().try_acquire_owned() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "relay busy").into_response();
+    };
+
     ws.max_message_size(MAX_WS_FRAME_SIZE)
         .max_frame_size(MAX_WS_FRAME_SIZE)
-        .on_upgrade(move |socket| handle_ws_connection(socket, state))
+        .on_upgrade(move |socket| handle_ws_connection(socket, state, auth_permit))
+}
+
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    headers.insert("cache-control", HeaderValue::from_static("no-store"));
+    headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    res
 }
 
 async fn shutdown_signal() {

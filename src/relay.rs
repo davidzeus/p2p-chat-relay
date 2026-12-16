@@ -6,7 +6,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 
 use crate::auth::{
     generate_challenge_nonce, verify_auth_response, AuthChallenge, AuthOk, AuthResponse,
@@ -14,13 +14,15 @@ use crate::auth::{
 };
 use crate::onion_hop::{build_padded_next_packet, decrypt_onion_layer, RelayPool};
 use crate::protocol::{
-    Envelope, OnionDirective, OnionPacket, MAX_WS_FRAME_SIZE, ONION_PACKET_SIZE,
-    REDIS_INBOX_TTL_SECS,
+    is_valid_peer_id, Envelope, OnionDirective, OnionPacket, MAX_INBOX_MESSAGES,
+    MAX_WS_FRAME_SIZE, ONION_PACKET_SIZE, REDIS_INBOX_TTL_SECS,
 };
 
 const AUTH_TIMEOUT_SECS: u64 = 5;
 const KEEPALIVE_INTERVAL_SECS: u64 = 25;
 const PEER_CHANNEL_CAPACITY: usize = 128;
+const MAX_CONCURRENT_PEERS: usize = 4096;
+const MAX_PENDING_AUTH: usize = 256;
 
 /// Rate-limiter simple por conexión (ventana deslizante de 1 segundo).
 const RATE_LIMIT_MAX_MSGS_PER_SEC: u32 = 60;
@@ -38,6 +40,8 @@ pub struct RelayState {
     pub peers: DashMap<String, PeerHandle>,
     pub redis: redis::aio::ConnectionManager,
     pub onion_pool: Arc<RelayPool>,
+    pub auth_semaphore: Arc<Semaphore>,
+    pub peer_semaphore: Arc<Semaphore>,
 }
 
 impl RelayState {
@@ -51,6 +55,8 @@ impl RelayState {
             peers: DashMap::new(),
             redis,
             onion_pool,
+            auth_semaphore: Arc::new(Semaphore::new(MAX_PENDING_AUTH)),
+            peer_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PEERS)),
         })
     }
 
@@ -85,7 +91,11 @@ impl RateLimiter {
 }
 
 /// Maneja el ciclo completo de una conexión WebSocket entrante en `/ws`.
-pub async fn handle_ws_connection(socket: WebSocket, state: Arc<RelayState>) {
+pub async fn handle_ws_connection(
+    socket: WebSocket,
+    state: Arc<RelayState>,
+    auth_permit: tokio::sync::OwnedSemaphorePermit,
+) {
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     // 1. Enviar desafío Ed25519 obligatorio
@@ -127,6 +137,13 @@ pub async fn handle_ws_connection(socket: WebSocket, state: Arc<RelayState>) {
             let _ = ws_tx.send(Message::Close(None)).await;
             return;
         }
+    };
+
+    // Liberar slot de autenticación pendiente y adquirir slot de peer conectado
+    drop(auth_permit);
+    let Ok(_peer_permit) = state.peer_semaphore.clone().try_acquire_owned() else {
+        let _ = ws_tx.send(Message::Close(None)).await;
+        return;
     };
 
     // Confirmar autenticación exitosa
@@ -359,6 +376,9 @@ async fn deliver_ephemeral(
     envelope: &Envelope,
     high_priority: bool,
 ) -> bool {
+    if !is_valid_peer_id(target_peer_id) {
+        return false;
+    }
     let Some(peer) = state.peers.get(target_peer_id) else {
         return false;
     };
@@ -393,6 +413,9 @@ async fn enqueue_in_redis(
     envelope: &Envelope,
     ttl_secs: Option<i64>,
 ) {
+    if !is_valid_peer_id(target_peer_id) {
+        return;
+    }
     let Ok(serialized) = serde_json::to_string(envelope) else {
         return;
     };
@@ -408,6 +431,10 @@ async fn enqueue_in_redis(
         .cmd("RPUSH")
         .arg(&key)
         .arg(&serialized)
+        .cmd("LTRIM")
+        .arg(&key)
+        .arg(-MAX_INBOX_MESSAGES)
+        .arg(-1)
         .cmd("EXPIRE")
         .arg(&key)
         .arg(ttl)

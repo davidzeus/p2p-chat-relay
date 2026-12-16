@@ -1,3 +1,4 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 
 const POOL_CHANNEL_CAPACITY: usize = 256;
+const MAX_RELAY_POOL_CONNS: usize = 128;
 
 /// Descifra una capa del paquete Onion usando la clave privada X25519 del nodo
 /// y ChaCha20-Poly1305 con clave derivada mediante BLAKE3.
@@ -80,13 +82,16 @@ impl RelayPool {
     }
 
     /// Reenvía un paquete Onion de 1024 bytes hacia `next_ws_url` reutilizando la conexión del pool.
+    /// Incluye protección SSRF contra redes privadas/internas y límite de conexiones salientes.
     pub async fn forward_packet(
         &self,
         next_ws_url: &str,
         packet: [u8; ONION_PACKET_SIZE],
     ) -> Result<(), String> {
-        if !next_ws_url.starts_with("ws://") && !next_ws_url.starts_with("wss://") {
-            return Err("invalid next_ws_url scheme".to_string());
+        validate_outbound_relay_url(next_ws_url).await?;
+
+        if !self.conns.contains_key(next_ws_url) && self.conns.len() >= MAX_RELAY_POOL_CONNS {
+            return Err("relay pool outbound connection limit reached".to_string());
         }
 
         let sender = self.get_or_spawn_sender(next_ws_url);
@@ -121,6 +126,125 @@ impl RelayPool {
 
         tx
     }
+}
+
+async fn validate_outbound_relay_url(raw_url: &str) -> Result<(), String> {
+    if raw_url.len() > 256 {
+        return Err("next_ws_url too long".to_string());
+    }
+
+    let allow_insecure = std::env::var("ALLOW_INSECURE_WS_FORWARD")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false);
+
+    let (default_port, rest) = if let Some(r) = raw_url.strip_prefix("wss://") {
+        (443u16, r)
+    } else if allow_insecure {
+        if let Some(r) = raw_url.strip_prefix("ws://") {
+            (80u16, r)
+        } else {
+            return Err("next_ws_url must use wss://".to_string());
+        }
+    } else {
+        return Err("next_ws_url must use wss://".to_string());
+    };
+
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("invalid next_ws_url authority".to_string());
+    }
+
+    let (host, port) = if authority.starts_with('[') {
+        // IPv6 literal [addr]:port
+        let end_bracket = authority
+            .find(']')
+            .ok_or_else(|| "invalid ipv6 host".to_string())?;
+        let h = &authority[1..end_bracket];
+        let after = &authority[end_bracket + 1..];
+        let p = if let Some(port_str) = after.strip_prefix(':') {
+            port_str
+                .parse::<u16>()
+                .map_err(|_| "invalid port".to_string())?
+        } else if after.is_empty() {
+            default_port
+        } else {
+            return Err("invalid host/port".to_string());
+        };
+        (h, p)
+    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        let p = port_str
+            .parse::<u16>()
+            .map_err(|_| "invalid port".to_string())?;
+        (h, p)
+    } else {
+        (authority, default_port)
+    };
+
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower.is_empty()
+        || host_lower == "localhost"
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+        || matches!(
+            host_lower.as_str(),
+            "redis" | "relay" | "cloudflared" | "coturn"
+        )
+    {
+        return Err("forbidden internal relay host".to_string());
+    }
+
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| "dns resolution failed for next_ws_url".to_string())?;
+
+    let mut resolved_any = false;
+    for addr in addrs {
+        resolved_any = true;
+        if is_forbidden_ip(addr.ip()) {
+            return Err("ssrf protection: forbidden target ip range".to_string());
+        }
+    }
+
+    if !resolved_any {
+        return Err("no addresses resolved for next_ws_url".to_string());
+    }
+    Ok(())
+}
+
+fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_v4(v4),
+        IpAddr::V6(v6) => is_forbidden_v6(v6),
+    }
+}
+
+fn is_forbidden_v4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || ip.is_unspecified()
+        // 0.0.0.0/8 ("this network")
+        || octets[0] == 0
+        // 100.64.0.0/10 (CGNAT)
+        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+}
+
+fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_forbidden_v4(v4);
+    }
+    let segs = ip.segments();
+    ip.is_loopback()
+        || ip.is_multicast()
+        || ip.is_unspecified()
+        // fc00::/7 (Unique Local Address)
+        || (segs[0] & 0xfe00) == 0xfc00
+        // fe80::/10 (Link-local)
+        || (segs[0] & 0xffc0) == 0xfe80
 }
 
 async fn run_relay_worker(
