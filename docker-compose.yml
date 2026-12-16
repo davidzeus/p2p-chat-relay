@@ -1,0 +1,83 @@
+services:
+  relay:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: p2p-chat-relay
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      NODE_NAME: ${NODE_NAME:-home-relay-01}
+      NODE_WS_URL: ${NODE_WS_URL:-wss://relay.example.com/ws}
+      RELAY_BIND_ADDR: ${RELAY_BIND_ADDR:-0.0.0.0:8080}
+      NODE_ED25519_SEED_HEX: ${NODE_ED25519_SEED_HEX:-}
+      NODE_X25519_SEED_HEX: ${NODE_X25519_SEED_HEX:-}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      RUST_LOG: ${RUST_LOG:-info,p2p_chat_relay=info}
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - internal_net
+
+  redis:
+    image: redis:7-alpine
+    container_name: p2p-chat-redis
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - volatile-ttl
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - internal_net
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: p2p-chat-cloudflared
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?Define CLOUDFLARE_TUNNEL_TOKEN en .env}
+    depends_on:
+      - relay
+    networks:
+      - internal_net
+
+  coturn:
+    image: coturn/coturn:latest
+    container_name: p2p-chat-coturn
+    profiles: ["with-turn"]
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./coturn/turnserver.conf:/etc/coturn/turnserver.conf:ro
+    command:
+      - -c
+      - /etc/coturn/turnserver.conf
+      - --realm=${TURN_REALM:-turn.example.com}
+      - --static-auth-secret=${TURN_SECRET:?Define TURN_SECRET en .env}
+      - --external-ip=${PUBLIC_IP:-}
+
+networks:
+  internal_net:
+    driver: bridge
+    internal: false

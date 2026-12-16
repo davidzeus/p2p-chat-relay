@@ -1,0 +1,55 @@
+Actúa como un arquitecto senior de sistemas distribuidos y seguridad en Rust. Construye desde cero el proyecto completo `p2p-chat-relay` optimizado para desplegarse inicialmente como un **nodo único en una PC doméstica con Docker** (detrás de Cloudflare Tunnel), pero preparado nativamente para escalar a una red multi-nodo con enrutamiento cebolla (Onion Routing) cuando se sumen más servidores.
+
+### 1. Arquitectura y Modelo Zero-Knowledge
+- **Cero persistencia en disco:** El servidor jamás guarda mensajes, logs de IPs ni historiales en almacenamiento permanente.
+- **Sin puertos expuestos en el router (para el relé):** El tráfico WebSocket entra exclusivamente cifrado a través de `cloudflared` (Cloudflare Tunnel).
+- **Soporte CGNAT opcional (`coturn` con Docker Compose profile):** Incluye `coturn` bajo el profile `with-turn` para habilitar NAT traversal P2P desde casa si se abre el puerto UDP 3478, o correr solo el relé (`docker compose up -d`) sin abrir ningún puerto.
+
+### 2. Estructura de Archivos Requerida
+p2p-chat-relay/
+├── Cargo.toml
+├── Dockerfile
+├── docker-compose.yml
+├── .env.example
+├── coturn/
+│   └── turnserver.conf
+├── scripts/
+│   └── gen_node_keys.sh          # Genera NODE_ED25519_SEED_HEX y NODE_X25519_SEED_HEX únicos
+└── src/
+    ├── main.rs
+    ├── auth.rs                   # Desafío-respuesta Ed25519 obligatorio
+    ├── protocol.rs               # Sobres opacos + formato OnionPacket (1024 bytes)
+    ├── onion_hop.rs              # Descifrado de capa X25519 + padding constante + reenvío
+    └── relay.rs                  # Enrutador en memoria (DashMap) + cola RAM Redis
+
+### 3. Especificaciones Técnicas del Backend (`src/`)
+1. **Identidad Criptográfica del Nodo (`/node-info` y `/health`):**
+   - Al iniciar, carga `NODE_ED25519_SEED_HEX` y `NODE_X25519_SEED_HEX` desde variables de entorno (o genera efímeras si están vacías) y deriva sus claves públicas.
+   - `GET /health` devuelve HTTP 200 JSON: `{"status":"ok","node_name":"...","online_peers":N}` (sin IPs ni IDs).
+   - `GET /node-info` devuelve el descriptor público firmado con `Ed25519` (`node_id`, `ws_url`, `ed25519_pub_hex`, `x25519_pub_hex`, `signature_hex`) para que los clientes verifiquen el nodo.
+2. **Autenticación Obligatoria Ed25519 al Conectar (`/ws`):**
+   - Al abrir el WebSocket, envía `{"type":"auth_challenge","nonce_hex":"<32_bytes_aleatorios>"}`.
+   - El cliente tiene 5 segundos para responder con `{"type":"auth_response","ed25519_pub_hex":"...","x25519_pub_hex":"...","signature_hex":"..."}`.
+   - El servidor verifica la firma `Ed25519` sobre el nonce y deriva localmente `peer_id = blake3(ed25519_pub_bytes || x25519_pub_bytes)`. Si falla o vence el tiempo, cierra la conexión inmediatamente.
+3. **Enrutamiento de Sobres y Salto Cebolla (`protocol.rs`, `onion_hop.rs`, `relay.rs`):**
+   - Frame WebSocket máximo: `65_536` bytes + rate-limiting por conexión + `Ping`/`Pong` cada 25s para mantener vivo el túnel de Cloudflare.
+   - Soporta los siguientes tipos de sobres (`Envelope`):
+     - `P2pSignal`: retransmite candidatos ICE/STUN (`offer`, `answer`, `candidate`, `punch_sync`) en tiempo real si el destino está online.
+     - `OnionHop`: paquete de tamaño fijo de `1024` bytes. El nodo descifra su capa con su clave privada `X25519` (`ChaCha20-Poly1305`):
+       - Si la directiva interna es `DeliverToPeer { target_peer_id }`: extrae el `CipherMessage` interno y lo entrega al `peer_id` conectado (o lo encola en Redis si está offline).
+       - Si la directiva es `ForwardToRelay { next_ws_url }`: rellena el paquete nuevamente a `1024` bytes con entropía aleatoria y lo reenvía mediante un pool de conexiones WebSocket hacia `next_ws_url`.
+     - `CipherMessage`: entrega directa por WebSocket o cola RAM en Redis (`inbox:<peer_id>`) con TTL de 24h (`86400`s).
+     - `Ack` y `BurnAck`: confirmaciones efímeras de entrega y de destrucción de mensaje volátil en RAM.
+     - `WipeSignal`: paquete firmado de borrado remoto (Kill Switch) entregado con máxima prioridad.
+4. **Cola Offline 100% en RAM (`Redis`):**
+   - Pipeline atómico `LRANGE inbox:<peer_id> 0 -1` + `DEL inbox:<peer_id>` al autenticar el peer.
+   - Redis configurado con `--save "" --appendonly no --maxmemory 256mb --maxmemory-policy volatile-ttl` y `read_only: true`.
+
+### 4. Infraestructura Docker (`Dockerfile` y `docker-compose.yml`)
+- **Dockerfile:** Multi-stage build (`rust:1.85-slim-bookworm` -> `debian:bookworm-slim`), usuario no-root (`appuser`), binario stripped.
+- **docker-compose.yml:**
+  - Servicios base por defecto: `relay`, `redis` y `cloudflared` en una red interna aislada `internal_net` con `restart: unless-stopped`.
+  - Servicio opcional `coturn` bajo `profiles: ["with-turn"]`.
+- Incluye un `README.md` claro con los comandos para generar claves, configurar el túnel en Cloudflare Zero Trust apuntando a `http://relay:8080` y levantar el nodo con `docker compose up -d --build`.
+
+Genera todos los archivos completos y listos para compilar sin warnings.
