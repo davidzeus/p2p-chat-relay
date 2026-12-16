@@ -49,8 +49,6 @@ services:
       - 256mb
       - --maxmemory-policy
       - volatile-ttl
-      - --protected-mode
-      - "yes"
       - --rename-command
       - FLUSHALL
       - ""
