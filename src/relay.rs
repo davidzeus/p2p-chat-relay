@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use crate::auth::{
 use crate::onion_hop::{build_padded_next_packet, decrypt_onion_layer, RelayPool};
 use crate::protocol::{
     is_valid_peer_id, Envelope, OnionDirective, OnionPacket, MAX_INBOX_MESSAGES,
-    MAX_WS_FRAME_SIZE, ONION_PACKET_SIZE, REDIS_INBOX_TTL_SECS,
+    MAX_WS_FRAME_SIZE, REDIS_INBOX_TTL_SECS,
 };
 
 const AUTH_TIMEOUT_SECS: u64 = 5;
@@ -30,6 +31,7 @@ const RATE_LIMIT_MAX_MSGS_PER_SEC: u32 = 60;
 /// Conexión saliente de un peer autenticado con canal de alta prioridad para `WipeSignal`.
 #[derive(Clone)]
 pub struct PeerHandle {
+    pub conn_id: u64,
     pub high_prio_tx: mpsc::Sender<String>,
     pub normal_tx: mpsc::Sender<String>,
 }
@@ -37,11 +39,12 @@ pub struct PeerHandle {
 /// Estado compartido del servidor relé (100% en RAM).
 pub struct RelayState {
     pub identity: Arc<NodeIdentity>,
-    pub peers: DashMap<String, PeerHandle>,
+    pub peers: DashMap<String, Vec<PeerHandle>>,
     pub redis: redis::aio::ConnectionManager,
     pub onion_pool: Arc<RelayPool>,
     pub auth_semaphore: Arc<Semaphore>,
     pub peer_semaphore: Arc<Semaphore>,
+    next_conn_id: AtomicU64,
 }
 
 impl RelayState {
@@ -57,11 +60,16 @@ impl RelayState {
             onion_pool,
             auth_semaphore: Arc::new(Semaphore::new(MAX_PENDING_AUTH)),
             peer_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PEERS)),
+            next_conn_id: AtomicU64::new(1),
         })
     }
 
     pub fn online_peers_count(&self) -> usize {
         self.peers.len()
+    }
+
+    fn alloc_conn_id(&self) -> u64 {
+        self.next_conn_id.fetch_add(1, Ordering::Relaxed)
     }
 }
 
@@ -157,17 +165,16 @@ pub async fn handle_ws_connection(
         }
     }
 
-    // 3. Registrar peer en memoria (DashMap)
+    // 3. Registrar peer en memoria (DashMap) sin expulsar otras conexiones activas del mismo peer
+    let conn_id = state.alloc_conn_id();
     let (high_prio_tx, mut high_prio_rx) = mpsc::channel::<String>(PEER_CHANNEL_CAPACITY);
     let (normal_tx, mut normal_rx) = mpsc::channel::<String>(PEER_CHANNEL_CAPACITY);
 
-    state.peers.insert(
-        peer_id.clone(),
-        PeerHandle {
-            high_prio_tx,
-            normal_tx: normal_tx.clone(),
-        },
-    );
+    state.peers.entry(peer_id.clone()).or_default().push(PeerHandle {
+        conn_id,
+        high_prio_tx,
+        normal_tx: normal_tx.clone(),
+    });
 
     // 4. Drenar cola offline en Redis RAM de forma atómica (LRANGE + DEL)
     drain_offline_inbox(&state, &peer_id, &normal_tx).await;
@@ -214,17 +221,21 @@ pub async fn handle_ws_connection(
                 if txt.len() > MAX_WS_FRAME_SIZE || !rate_limiter.allow() {
                     break;
                 }
-                if let Ok(envelope) = serde_json::from_str::<Envelope>(txt.as_str()) {
-                    process_envelope(&state, &peer_id, envelope).await;
+                match serde_json::from_str::<Envelope>(txt.as_str()) {
+                    Ok(envelope) => process_envelope(&state, &peer_id, envelope).await,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "invalid envelope json received");
+                    }
                 }
             }
             Message::Binary(bin) => {
                 if bin.len() > MAX_WS_FRAME_SIZE || !rate_limiter.allow() {
                     break;
                 }
-                if bin.len() == ONION_PACKET_SIZE {
-                    if let Ok(packet) = OnionPacket::from_slice(&bin) {
-                        handle_onion_packet(&state, &packet).await;
+                match OnionPacket::from_slice(&bin) {
+                    Ok(packet) => handle_onion_packet(&state, &packet).await,
+                    Err(err) => {
+                        tracing::warn!(len = bin.len(), error = %err, "invalid binary onion packet");
                     }
                 }
             }
@@ -233,8 +244,14 @@ pub async fn handle_ws_connection(
         }
     }
 
-    // 7. Limpieza en memoria al desconectar
-    state.peers.remove(&peer_id);
+    // 7. Limpieza en memoria al desconectar (solo esta conexión específica)
+    if let Some(mut handles) = state.peers.get_mut(&peer_id) {
+        handles.retain(|h| h.conn_id != conn_id);
+        if handles.is_empty() {
+            drop(handles);
+            state.peers.remove_if(&peer_id, |_, v| v.is_empty());
+        }
+    }
     writer_task.abort();
 }
 
@@ -338,7 +355,10 @@ async fn process_envelope(state: &Arc<RelayState>, sender_peer_id: &str, envelop
 async fn handle_onion_packet(state: &Arc<RelayState>, packet: &OnionPacket) {
     let directive = match decrypt_onion_layer(&state.identity, packet) {
         Ok(d) => d,
-        Err(_) => return,
+        Err(err) => {
+            tracing::warn!(error = %err, "onion layer decrypt failed");
+            return;
+        }
     };
 
     match directive {
@@ -377,9 +397,10 @@ async fn deliver_ephemeral(
     high_priority: bool,
 ) -> bool {
     if !is_valid_peer_id(target_peer_id) {
+        tracing::warn!("invalid target_peer_id format");
         return false;
     }
-    let Some(peer) = state.peers.get(target_peer_id) else {
+    let Some(handles) = state.peers.get(target_peer_id) else {
         return false;
     };
 
@@ -387,13 +408,18 @@ async fn deliver_ephemeral(
         return false;
     };
 
-    let tx = if high_priority {
-        &peer.high_prio_tx
-    } else {
-        &peer.normal_tx
-    };
-
-    tx.try_send(json).is_ok()
+    let mut delivered = false;
+    for peer in handles.iter() {
+        let tx = if high_priority {
+            &peer.high_prio_tx
+        } else {
+            &peer.normal_tx
+        };
+        if tx.try_send(json.clone()).is_ok() {
+            delivered = true;
+        }
+    }
+    delivered
 }
 
 async fn deliver_or_queue(
